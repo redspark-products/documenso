@@ -21,17 +21,22 @@ export async function dynamicActivate(locale: string) {
 }
 
 const parseLanguageFromLocale = (locale: string): SupportedLanguageCodes | null => {
-  const [language, _country] = locale.split('-');
+  const normalizedLocale = locale.split(';')[0].trim().toLowerCase();
 
-  const foundSupportedLanguage = APP_I18N_OPTIONS.supportedLangs.find(
-    (lang): lang is SupportedLanguageCodes => lang === language,
-  );
-
-  if (!foundSupportedLanguage) {
+  if (!normalizedLocale) {
     return null;
   }
 
-  return foundSupportedLanguage;
+  const exactMatch = APP_I18N_OPTIONS.supportedLangs.find((lang) => lang.toLowerCase() === normalizedLocale);
+
+  if (exactMatch) {
+    return exactMatch;
+  }
+
+  // Region-tagged codes like 'pt-BR' must still match a bare 'pt' or a sibling region like 'pt-PT'.
+  const [language] = normalizedLocale.split('-');
+
+  return APP_I18N_OPTIONS.supportedLangs.find((lang) => lang.split('-')[0].toLowerCase() === language) ?? null;
 };
 
 type ExtractLocaleDataOptions = {
