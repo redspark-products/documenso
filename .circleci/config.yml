@@ -1,0 +1,29 @@
+version: 2.1
+
+orbs:
+  aws-cli: circleci/aws-cli@5.1.1
+
+jobs:
+  release-image:
+    # Machine executor: the build needs a real Docker daemon, and it is x86_64, matching ECS.
+    machine:
+      image: ubuntu-2404:current
+    resource_class: large
+    steps:
+      - checkout
+      # OIDC into the ECR account; build_holmes.sh only accepts credentials through a named profile.
+      - aws-cli/setup:
+          role_arn: ${AWS_ROLE_ARN}
+          region: sa-east-1
+          profile_name: holmes-ci
+      - run:
+          name: Build e push da imagem para o ECR
+          command: ./docker/build_holmes.sh release -p holmes-ci -t "${CIRCLE_SHA1:0:7}"
+
+workflows:
+  release:
+    jobs:
+      - release-image:
+          filters:
+            branches:
+              only: main
