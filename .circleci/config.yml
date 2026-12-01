@@ -11,19 +11,232 @@ jobs:
     resource_class: large
     steps:
       - checkout
-      # OIDC into the ECR account; build_holmes.sh only accepts credentials through a named profile.
+      # The ECR push keys (AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY) come from the `holmes`
+      # context; account and region are project variables, since the repo is public.
+      # build_holmes.sh only accepts credentials through a named profile.
       - aws-cli/setup:
-          role_arn: ${AWS_ROLE_ARN}
-          region: sa-east-1
+          region: ${AWS_REGION}
           profile_name: holmes-ci
       - run:
           name: Build e push da imagem para o ECR
+          # build_holmes.sh reads AWS_ACCOUNT_ID and AWS_REGION from the environment.
           command: ./docker/build_holmes.sh release -p holmes-ci -t "${CIRCLE_SHA1:0:7}"
+
+  # Deploy da unidade app no ECS: NÃO roda Terraform. Assume por OIDC a role do CI deste
+  # projeto (stack ci do bridge-documenso-iac), que só pode iniciar e acompanhar a Step
+  # Function do ambiente. Quem escreve no ECS é a Step Function, com o destino fixo no
+  # Terraform. Daqui só sai a versão.
+  #
+  # Um job só para todos os ambientes: o repo é público, então role, state machine e
+  # região vêm do context (documenso-lab, documenso-homolog, documenso-sign), com os
+  # mesmos nomes de variável em todos. Nenhum identificador da AWS fica neste arquivo.
+  deploy_app:
+    docker:
+      # Imagem pública com AWS CLI e jq. Sem aws_auth e sem chave estática: o único
+      # acesso à AWS deste job é o OIDC abaixo.
+      - image: cimg/aws:2026.10
+    steps:
+      - run:
+          name: Confere variáveis do context
+          command: |
+            set -euo pipefail
+            # Imprime só o NOME do que falta, nunca o valor: os logs de um projeto
+            # público podem ser públicos.
+            missing=0
+            for var in AWS_ROLE_ARN STATE_MACHINE_ARN AWS_REGION DEPLOY_ENVIRONMENT CIRCLE_OIDC_TOKEN_V2; do
+              if [ -z "${!var:-}" ]; then
+                echo "Erro: a variável $var está vazia. Confira o context do ambiente (documenso-lab, documenso-homolog ou documenso-sign)." >&2
+                missing=1
+              fi
+            done
+            exit "$missing"
+      - run:
+          name: Calcula a tag da versão
+          command: |
+            set -euo pipefail
+            # Tem que ser EXATAMENTE a tag que o release-image publicou no ECR: mesma
+            # expressão do job de build. A Step Function só aceita ^[A-Za-z0-9_.-]{1,128}$.
+            TAG="${CIRCLE_SHA1:0:7}"
+            if ! [[ "$TAG" =~ ^[A-Za-z0-9_.-]{1,128}$ ]]; then
+              echo "Erro: tag inválida: '$TAG'." >&2
+              exit 1
+            fi
+            # $BASH_ENV é lido no início de cada step: o TAG vale para os seguintes.
+            echo "export TAG='$TAG'" >> "$BASH_ENV"
+            echo "Tag: $TAG"
+      # CircleCI Deploys: só rastreamento/visibilidade. O binário `circleci` é injetado
+      # no job pelo agente. Requer o Environment Integration (tipo Custom) no app do
+      # CircleCI; --environment-name auto-cria se faltar. O deploy-name inclui o workflow
+      # id p/ ser único por execução e ser referenciado nos steps de status abaixo.
+      - run:
+          name: Registrar deploy no CircleCI Deploys (plan)
+          command: |
+            circleci run release plan "documenso-${DEPLOY_ENVIRONMENT}-${CIRCLE_WORKFLOW_ID}" \
+              --environment-name="$DEPLOY_ENVIRONMENT" \
+              --component-name=documenso \
+              --target-version="$TAG"
+            circleci run release update "documenso-${DEPLOY_ENVIRONMENT}-${CIRCLE_WORKFLOW_ID}" --status=RUNNING
+      - run:
+          name: Deploy app pela Step Function
+          # O run espera o rollout (até 40 min na Step Function); o default de 10 min
+          # sem saída derrubaria o job.
+          no_output_timeout: 45m
+          command: |
+            set -euo pipefail
+
+            # Chave estática no ambiente (ex.: variável do projeto) tem precedência sobre
+            # o web identity na cadeia de credenciais: sem o unset, o deploy rodaria com
+            # outra identidade, fora da restrição de vcs-ref da trust da role.
+            unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+            # OIDC: o CLI assume sozinho a AWS_ROLE_ARN do context com o token deste
+            # arquivo. Token V2: a trust da role confere o vcs-ref (branch), que só
+            # existe no V2.
+            echo "$CIRCLE_OIDC_TOKEN_V2" > /tmp/oidc-token
+            export AWS_WEB_IDENTITY_TOKEN_FILE=/tmp/oidc-token
+            export AWS_ROLE_SESSION_NAME="circleci-documenso-deploy"
+
+            # A entrada é SÓ a versão (a state machine valida o formato). jq monta o
+            # JSON para a tag nunca ser interpretada pelo shell.
+            INPUT="$(jq -nc --arg v "$TAG" '{version: $v}')"
+            EXECUTION_NAME="circleci-${CIRCLE_WORKFLOW_ID}-${CIRCLE_BUILD_NUM}"
+            # O executionArn tem o account id: fica na variável e não vai para o log.
+            EXECUTION_ARN="$(aws stepfunctions start-execution \
+              --state-machine-arn "$STATE_MACHINE_ARN" \
+              --name "$EXECUTION_NAME" \
+              --input "$INPUT" \
+              --query executionArn --output text)"
+            echo "Execução iniciada: $EXECUTION_NAME"
+
+            # Acompanha até terminar. O job falha junto com o deploy e imprime o
+            # error/cause da state machine. O output do sucesso não é impresso: pode
+            # trazer ARNs.
+            while :; do
+              STATUS="$(aws stepfunctions describe-execution --execution-arn "$EXECUTION_ARN" --query status --output text)"
+              case "$STATUS" in
+                RUNNING) sleep 15 ;;
+                SUCCEEDED)
+                  echo "Deploy de $TAG em $DEPLOY_ENVIRONMENT concluído."
+                  exit 0 ;;
+                *)
+                  aws stepfunctions describe-execution --execution-arn "$EXECUTION_ARN" \
+                    --query '{status: status, error: error, cause: cause}'
+                  exit 1 ;;
+              esac
+            done
+      - run:
+          name: Marca deploy como SUCCESS
+          when: on_success
+          command: circleci run release update "documenso-${DEPLOY_ENVIRONMENT}-${CIRCLE_WORKFLOW_ID}" --status=SUCCESS
+      - run:
+          name: Marca deploy como FAILED
+          when: on_fail
+          command: circleci run release update "documenso-${DEPLOY_ENVIRONMENT}-${CIRCLE_WORKFLOW_ID}" --status=FAILED
 
 workflows:
   release:
     jobs:
       - release-image:
+          context: holmes
           filters:
             branches:
               only: main
+
+      # Fora da main, a imagem só é gerada e publicada depois de uma aprovação manual.
+      - hold_release_image_feature:
+          type: approval
+          filters:
+            branches:
+              ignore: main
+      - release-image:
+          name: release-image_feature
+          context: holmes
+          requires:
+            - hold_release_image_feature
+          filters:
+            branches:
+              ignore: main
+
+      # Um par aprovação + deploy por ambiente × branch. Cada ambiente requer só o build
+      # (independentes). O filtro de cada par tem de caber no allowed_vcs_refs da ci do
+      # ambiente, senão o OIDC é negado: lab e homolog aceitam refs/heads/*, sign só a
+      # main (por isso sign não tem par feature).
+      - hold_deploy_lab_main:
+          type: approval
+          requires:
+            - release-image
+          filters:
+            branches:
+              only: main
+      - deploy_app:
+          name: deploy_lab_main
+          context: documenso-lab
+          requires:
+            - hold_deploy_lab_main
+          filters:
+            branches:
+              only: main
+
+      - hold_deploy_homolog_main:
+          type: approval
+          requires:
+            - release-image
+          filters:
+            branches:
+              only: main
+      - deploy_app:
+          name: deploy_homolog_main
+          context: documenso-homolog
+          requires:
+            - hold_deploy_homolog_main
+          filters:
+            branches:
+              only: main
+
+      - hold_deploy_sign_main:
+          type: approval
+          requires:
+            - release-image
+          filters:
+            branches:
+              only: main
+      - deploy_app:
+          name: deploy_sign_main
+          context: documenso-sign
+          requires:
+            - hold_deploy_sign_main
+          filters:
+            branches:
+              only: main
+
+      - hold_deploy_lab_feature:
+          type: approval
+          requires:
+            - release-image_feature
+          filters:
+            branches:
+              ignore: main
+      - deploy_app:
+          name: deploy_lab_feature
+          context: documenso-lab
+          requires:
+            - hold_deploy_lab_feature
+          filters:
+            branches:
+              ignore: main
+
+      - hold_deploy_homolog_feature:
+          type: approval
+          requires:
+            - release-image_feature
+          filters:
+            branches:
+              ignore: main
+      - deploy_app:
+          name: deploy_homolog_feature
+          context: documenso-homolog
+          requires:
+            - hold_deploy_homolog_feature
+          filters:
+            branches:
+              ignore: main
