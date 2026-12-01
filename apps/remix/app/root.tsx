@@ -73,32 +73,25 @@ export async function loader({ context, request }: Route.LoaderArgs) {
     organisations = await getOrganisationSession({ userId: session.user.id });
   }
 
-  return data(
-    {
-      lang,
-      theme: getTheme(),
-      disableAnimations,
-      userPreferences,
-      basePath: getBasePath(),
-      // Surface the per-request CSP nonce produced by `securityHeadersMiddleware` so all
-      // SSR-rendered <script>/<style> elements in this layout (and child
-      // routes that need it) can carry the matching nonce attribute.
-      nonce: context.get(nonceContext),
-      session: session.isAuthenticated
-        ? {
-            user: session.user,
-            session: session.session,
-            organisations: organisations || [],
-          }
-        : null,
-      publicEnv: createPublicEnv(),
-    },
-    {
-      headers: {
-        'Set-Cookie': await langCookie.serialize(lang),
-      },
-    },
-  );
+  return data({
+    lang,
+    theme: getTheme(),
+    disableAnimations,
+    userPreferences,
+    basePath: getBasePath(),
+    // Surface the per-request CSP nonce produced by `securityHeadersMiddleware` so all
+    // SSR-rendered <script>/<style> elements in this layout (and child
+    // routes that need it) can carry the matching nonce attribute.
+    nonce: context.get(nonceContext),
+    session: session.isAuthenticated
+      ? {
+          user: session.user,
+          session: session.session,
+          organisations: organisations || [],
+        }
+      : null,
+    publicEnv: createPublicEnv(),
+  });
 }
 
 export function Layout({ children }: { children: React.ReactNode }) {
