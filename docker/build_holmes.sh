@@ -4,9 +4,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MONOREPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-AWS_REGION="sa-east-1"
-AWS_ACCOUNT_ID="096313777391"
-ECR_REGISTRY="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
 IMAGE_NAME="bridge/documenso"
 SOURCE_CODE_URL="https://github.com/redspark-products/documenso"
 
@@ -18,19 +15,23 @@ usage() {
   cat <<EOF
 Uso:
   docker/build_holmes.sh build [-t <tag>]
-  docker/build_holmes.sh release -p <aws-profile> [-t <tag>]
+  docker/build_holmes.sh release -p <aws-profile> -a <account-id> -r <region> [-t <tag>]
 
 Comandos:
   build     Gera a imagem local $IMAGE_NAME:<tag>.
-  release   Gera a imagem e envia para $ECR_REGISTRY/$IMAGE_NAME:<tag>.
+  release   Gera a imagem e envia para o ECR da conta informada, em $IMAGE_NAME:<tag>.
 
 Opções:
-  -p <profile>  Profile da AWS CLI (obrigatório no release).
-  -t <tag>      Tag da imagem. Sem ela, o script pergunta; Enter usa "latest".
-  -h            Mostra esta ajuda.
+  -p <profile>     Profile da AWS CLI (obrigatório no release).
+  -a <account-id>  Conta AWS do ECR (obrigatório no release; padrão: \$AWS_ACCOUNT_ID).
+  -r <region>      Região do ECR (obrigatório no release; padrão: \$AWS_REGION).
+  -t <tag>         Tag da imagem. Sem ela, o script pergunta; Enter usa "latest".
+  -h               Mostra esta ajuda.
 
 Variáveis:
-  PLATFORM      Plataforma da imagem (padrão: linux/amd64).
+  AWS_ACCOUNT_ID  Conta AWS do ECR, quando -a não é passado.
+  AWS_REGION      Região do ECR, quando -r não é passado.
+  PLATFORM        Plataforma da imagem (padrão: linux/amd64).
 EOF
 }
 
@@ -55,6 +56,19 @@ assert_valid_tag() {
   if ! [[ "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
     fail "tag inválida: '$TAG'. Use letras, números, '_', '.' ou '-' (até 128 caracteres)."
   fi
+}
+
+# The repo is public, so the account and region never live in this file: they come from
+# flags or from the environment (CircleCI project variables, which it also masks in logs).
+assert_ecr_target() {
+  [ -n "$AWS_ACCOUNT_ID" ] || fail "o release precisa da conta AWS do ECR: -a <account-id> ou AWS_ACCOUNT_ID."
+  [ -n "$AWS_REGION" ] || fail "o release precisa da região do ECR: -r <region> ou AWS_REGION."
+
+  if ! [[ "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
+    fail "conta AWS inválida: deve ter 12 dígitos."
+  fi
+
+  ECR_REGISTRY="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
 }
 
 assert_docker_running() {
@@ -104,7 +118,7 @@ push_image() {
   docker tag "$IMAGE_NAME:$TAG" "$remote_image"
   docker push "$remote_image"
 
-  echo "Publicado: $remote_image"
+  echo "Publicado: $IMAGE_NAME:$TAG"
 }
 
 COMMAND="${1:-}"
@@ -117,11 +131,16 @@ fi
 shift
 
 AWS_PROFILE=""
+AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID:-}"
+AWS_REGION="${AWS_REGION:-}"
+ECR_REGISTRY=""
 TAG=""
 
-while getopts ":p:t:h" opt; do
+while getopts ":p:a:r:t:h" opt; do
   case "$opt" in
     p) AWS_PROFILE="$OPTARG" ;;
+    a) AWS_ACCOUNT_ID="$OPTARG" ;;
+    r) AWS_REGION="$OPTARG" ;;
     t) TAG="$OPTARG" ;;
     h)
       usage
@@ -142,6 +161,7 @@ case "$COMMAND" in
     ;;
   release)
     [ -n "$AWS_PROFILE" ] || fail "o release precisa do profile da AWS: -p <profile>."
+    assert_ecr_target
     assert_docker_running
     ask_tag
     assert_valid_tag
